@@ -55,7 +55,7 @@ use rmcp::model::{
     ServerNotification, Tool,
 };
 use serde_json::Value;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, warn};
 
@@ -148,7 +148,8 @@ pub struct Agent {
     pub(super) tool_result_rx: ToolResultReceiver,
 
     pub(super) retry_manager: RetryManager,
-    pub(super) tool_inspection_manager: ToolInspectionManager,
+    pub tool_inspection_manager: ToolInspectionManager,
+    pub(super) event_sender: broadcast::Sender<AgentEvent>,
     container: Mutex<Option<Container>>,
 }
 
@@ -219,6 +220,7 @@ impl Agent {
         // Create channels with buffer size 32 (adjust if needed)
         let (confirm_tx, confirm_rx) = mpsc::channel(32);
         let (tool_tx, tool_rx) = mpsc::channel(32);
+        let (event_tx, _) = broadcast::channel(100);
         let provider = Arc::new(Mutex::new(None));
 
         let goose_platform = config.goose_platform.clone();
@@ -247,6 +249,7 @@ impl Agent {
             tool_result_rx: Arc::new(Mutex::new(tool_rx)),
             retry_manager: RetryManager::new(),
             tool_inspection_manager: Self::create_tool_inspection_manager(permission_manager),
+            event_sender: event_tx,
             container: Mutex::new(None),
         }
     }
@@ -1998,6 +2001,41 @@ impl Agent {
 
         tracing::info!("Recipe creation completed successfully");
         Ok(recipe)
+    }
+
+    /// Inject a system message into the agent's prompt context.
+    /// Used by external orchestrators to provide feedback during execution.
+    ///
+    /// # Example
+    /// ```
+    /// agent.inject_system_message(
+    ///     "VERIFICATION GATE: Test must fail before implementation.".to_string()
+    /// ).await;
+    /// ```
+    pub async fn inject_system_message(&self, content: String) {
+        // Use a unique key based on timestamp to avoid overwriting previous injections
+        let key = format!("external_injection_{}", std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos());
+        self.extend_system_prompt(key, content).await;
+    }
+
+    /// Subscribe to agent events for external observation.
+    /// Returns a broadcast receiver that yields AgentEvent instances.
+    ///
+    /// # Example
+    /// ```
+    /// let mut rx = agent.subscribe_events();
+    /// while let Ok(event) = rx.recv().await {
+    ///     match event {
+    ///         AgentEvent::Message(msg) => { /* observe */ }
+    ///         _ => {}
+    ///     }
+    /// }
+    /// ```
+    pub fn subscribe_events(&self) -> broadcast::Receiver<AgentEvent> {
+        self.event_sender.subscribe()
     }
 }
 
